@@ -1,0 +1,17 @@
+langchain
+langchain-core
+langchain-openai
+langgraph
+celery[redis]
+redis
+watchdog
+pydantic
+python-dotenv
+aiofiles
+tenacity
+imap_tools
+lark-oapi
+pytest
+mypy
+pre-commit
+requests

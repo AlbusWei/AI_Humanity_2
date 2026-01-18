@@ -1,0 +1,65 @@
+import json
+import threading
+from typing import Dict, Any, List
+from pathlib import Path
+from pydantic import BaseModel, Field
+from src.core.config import STATE_FILE
+from src.utils.logger import setup_logger
+
+logger = setup_logger("memory.state")
+
+class SystemState(BaseModel):
+    current_goal: str = "Idle"
+    short_term_memory: List[str] = Field(default_factory=list)
+    last_updated: str = ""
+    status: str = "active"
+    metadata: Dict[str, Any] = Field(default_factory=dict)
+
+class StateManager:
+    def __init__(self) -> None:
+        self.state_file = STATE_FILE
+        self._lock = threading.Lock()
+        self._ensure_state_file()
+
+    def _ensure_state_file(self) -> None:
+        if not self.state_file.exists():
+            initial_state = SystemState()
+            self.save_state(initial_state)
+
+    def load_state(self) -> SystemState:
+        with self._lock:
+            try:
+                if not self.state_file.exists():
+                    return SystemState()
+                
+                with open(self.state_file, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                    return SystemState(**data)
+            except Exception as e:
+                logger.error(f"Failed to load state: {e}")
+                return SystemState()
+
+    def save_state(self, state: SystemState) -> None:
+        with self._lock:
+            try:
+                import datetime
+                state.last_updated = datetime.datetime.now().isoformat()
+                
+                # Ensure directory exists
+                self.state_file.parent.mkdir(parents=True, exist_ok=True)
+                
+                with open(self.state_file, 'w', encoding='utf-8') as f:
+                    f.write(state.json(indent=2))
+            except Exception as e:
+                logger.error(f"Failed to save state: {e}")
+
+    def update(self, updates: Dict[str, Any]) -> SystemState:
+        current = self.load_state()
+        current_dict = current.dict()
+        current_dict.update(updates)
+        new_state = SystemState(**current_dict)
+        self.save_state(new_state)
+        return new_state
+
+# Global instance
+state_manager = StateManager()
