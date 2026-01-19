@@ -96,6 +96,9 @@ graph TD
     *   **Environment**: 最近的 IO 消息、文件变化摘要。
 *   **Decision Making (决策)**：
     *   调用 LLM (via LangChain ChatModel)。
+    *   **Model Selection Strategy**:
+        *   **Fast Model (Default)**: Uses `gemini-3-flash-preview` for routine tasks, context assembly, and quick decisions to optimize cost and latency.
+        *   **Complex Model**: Uses `gpt-5.2` (or `gemini-3-pro`) for high-complexity reasoning, coding, or ambiguous tasks. The Planner selects the model based on task complexity indicators.
     *   **Output Schema**: 强制 JSON 输出。
         ```json
         {

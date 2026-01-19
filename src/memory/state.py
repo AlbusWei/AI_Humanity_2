@@ -62,6 +62,21 @@ class StateManager:
     def update(self, updates: Dict[str, Any]) -> SystemState:
         current = self.load_state()
         current_dict = current.dict()
+        
+        # Special handling for short_term_memory to prevent overwrite
+        if 'short_term_memory' in updates:
+            new_mem = updates.pop('short_term_memory')
+            if isinstance(new_mem, list):
+                # Append new items, keep max 20
+                current.short_term_memory.extend(new_mem)
+                current.short_term_memory = current.short_term_memory[-20:]
+            elif isinstance(new_mem, str):
+                current.short_term_memory.append(new_mem)
+                current.short_term_memory = current.short_term_memory[-20:]
+            
+            # Update dict with modified list
+            current_dict['short_term_memory'] = current.short_term_memory
+            
         current_dict.update(updates)
         new_state = SystemState(**current_dict)
         self.save_state(new_state)

@@ -11,14 +11,8 @@ def update_state(current_goal: Optional[str] = None,
                  status: Optional[str] = None,
                  updates: Optional[str] = None) -> str:
     """
-    Updates the system state. 
-    Args:
-        current_goal: The new high-level goal.
-        active_project: The name of the current active project.
-        pdca_stage: Current stage (Plan, Do, Check, Act).
-        short_term_memory: List of recent items/notes.
-        status: System status (active, idle, etc).
-        updates: (Legacy) JSON string of updates.
+    Updates the system state. Pass fields to update as keyword arguments.
+    Example: update_state(current_goal="New Goal", pdca_stage="Plan")
     """
     try:
         kwargs = {}

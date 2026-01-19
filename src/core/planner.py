@@ -4,6 +4,7 @@ from typing import Dict, Any, List, Optional
 from langchain_core.messages import SystemMessage, HumanMessage
 from src.utils.maas import get_llm
 from src.utils.logger import setup_logger
+from src.utils.chat_logger import chat_logger
 from src.memory.state import state_manager
 from src.core.config import SYSTEM_DIR, WORKSPACE_DIR
 from src.skills.registry import get_all_tools
@@ -68,22 +69,30 @@ def build_context(source: str, payload: Dict[str, Any]) -> str:
 @shared_task(bind=True)
 def execute_cycle(self, source: str = "unknown", payload: Dict[str, Any] = None) -> Dict[str, Any]:
     """
-    The main cognitive cycle.
+    The main cognitive cycle implementing a ReAct loop.
     """
     if payload is None:
         payload = {}
         
     logger.info(f"Starting cycle from source: {source}")
+    chat_logger.log_interaction("System", f"Triggered by {source}")
     
     # 1. Assembly Context
     persona = load_persona()
-    context = build_context(source, payload)
+    base_context = build_context(source, payload)
     
-    # 2. LLM Decision
+    # 2. ReAct Loop
     llm = get_llm()
     tools = get_all_tools()
     
-    system_prompt = f"""
+    max_steps = 5
+    current_step = 0
+    cycle_history = ""
+    final_result = None
+    
+    while current_step < max_steps:
+        # Build prompt with history
+        system_prompt = f"""
 {persona}
 
 You are running in a loop. Analyze the context and decide what to do.
@@ -98,7 +107,7 @@ Output strictly valid JSON with this schema:
       "args": {{ "arg_name": "value" }}
   }}
 }}
-OR if absolutely no action needed (rare):
+OR if absolutely no action needed (rare) or task is complete:
 {{
   "thought": "reasoning for waiting...",
   "decision": "wait",
@@ -106,119 +115,94 @@ OR if absolutely no action needed (rare):
 }}
 
 Context:
-{context}
+{base_context}
+
+Cycle History (ReAct Log):
+{cycle_history}
 """
-    
-    try:
-        response = llm.invoke([
-            SystemMessage(content=system_prompt)
-        ])
-        
-        content = response.content
-        # Log the raw content for debugging if needed, but we rely on structured logs
-        
-        if isinstance(content, str):
-            # Clean markdown code blocks if present
-            if "```json" in content:
-                content = content.split("```json")[1].split("```")[0].strip()
-            elif "```" in content:
-                content = content.split("```")[1].split("```")[0].strip()
+        try:
+            response = llm.invoke([
+                SystemMessage(content=system_prompt),
+                HumanMessage(content="Proceed with the next step.")
+            ])
             
-            # Robust JSON loading
-            try:
-                decision_data = json.loads(content)
-            except json.JSONDecodeError:
-                # Try to extract the LAST valid JSON object (often the final decision) or the FIRST
-                import re
-                # Find all potential JSON objects
-                matches = re.findall(r'\{.*\}', content, re.DOTALL)
-                
-                valid_json = None
-                candidates = []
+            content = response.content
+            
+            # --- JSON Parsing Logic ---
+            decision_data = None
+            if isinstance(content, str):
+                if "```json" in content:
+                    content = content.split("```json")[1].split("```")[0].strip()
+                elif "```" in content:
+                    content = content.split("```")[1].split("```")[0].strip()
                 
                 try:
-                    # Attempt to find substrings that look like our schema
-                    idx = 0
-                    while idx < len(content):
-                        start = content.find('{', idx)
-                        if start == -1: break
-                        
-                        # Find matching brace
-                        balance = 0
-                        end = -1
-                        for i in range(start, len(content)):
-                            if content[i] == '{': balance += 1
-                            elif content[i] == '}': 
-                                balance -= 1
-                                if balance == 0:
-                                    end = i + 1
-                                    break
-                        
-                        if end != -1:
-                            candidate_str = content[start:end]
-                            try:
-                                obj = json.loads(candidate_str)
-                                # Check if it looks like our schema
-                                if "thought" in obj and ("decision" in obj or "action" in obj):
-                                    candidates.append(obj)
-                            except:
-                                pass
-                            idx = end
-                        else:
-                            break
-                            
-                    if candidates:
-                        decision_data = candidates[-1]
+                    decision_data = json.loads(content)
+                except json.JSONDecodeError:
+                     # Regex Fallback
+                    import re
+                    match = re.search(r'\{.*\}', content, re.DOTALL)
+                    if match:
+                        decision_data = json.loads(match.group(0))
                     else:
-                        # Fallback to previous greedy regex
-                        match = re.search(r'\{.*\}', content, re.DOTALL)
-                        if match:
-                            decision_data = json.loads(match.group(0))
-                        else:
-                            raise ValueError("No JSON found")
-                except Exception as e:
-                    # Last ditch effort
-                    try:
-                        decision_data = json.loads(content)
-                    except:
-                        raise ValueError(f"Failed to parse JSON from content: {content[:100]}... Error: {e}")
-            
-            # --- IMPROVED LOGGING ---
-            logger.info(f"Thought: {decision_data.get('thought')}")
-            if decision_data.get('decision') == 'execute_tool':
-                logger.info(f"Decision: Execute Tool '{decision_data.get('action', {}).get('tool')}'")
-            else:
-                logger.info(f"Decision: Wait")
-            
-            result = None
-            if decision_data.get("decision") == "execute_tool":
-                action = decision_data.get("action")
-                if action:
-                    tool_name = action.get("tool")
-                    tool_args = action.get("args", {})
-                    
-                    # Find tool
-                    selected_tool = next((t for t in tools if t.name == tool_name), None)
-                    if selected_tool:
-                        try:
-                            # Invoke tool
-                            result = selected_tool.invoke(tool_args)
-                            logger.info(f"Tool {tool_name} executed. Result: {result}")
-                            
-                            # If tool was write_file, ensure we return the path so next steps know
-                            if tool_name == "write_file" and "Successfully wrote" in str(result):
-                                pass
-                                
-                        except Exception as tool_err:
-                            logger.error(f"Tool execution failed: {tool_err}")
-                            result = str(tool_err)
-                    else:
-                        logger.warning(f"Tool {tool_name} not found.")
-            
-            return {"status": "success", "decision": decision_data, "result": result}
-            
-    except Exception as e:
-        logger.error(f"Planner failed: {e}")
-        return {"status": "error", "error": str(e)}
+                        raise ValueError("No JSON found")
 
-    return {"status": "success", "decision": "no_action"}
+            # --- Logging ---
+            thought = decision_data.get('thought')
+            decision = decision_data.get('decision')
+            
+            logger.info(f"Step {current_step} Thought: {thought}")
+            chat_logger.log_interaction("Thought", f"[Step {current_step}] {thought}")
+            
+            if decision == 'wait':
+                logger.info("Decision: Wait/Done")
+                chat_logger.log_interaction("Decision", "Wait/Done")
+                break
+                
+            if decision == 'execute_tool':
+                action = decision_data.get("action")
+                tool_name = action.get("tool")
+                tool_args = action.get("args", {})
+                
+                logger.info(f"Decision: Execute Tool '{tool_name}'")
+                chat_logger.log_interaction("Decision", f"Execute {tool_name}", metadata=str(tool_args))
+                
+                selected_tool = next((t for t in tools if t.name == tool_name), None)
+                if selected_tool:
+                    try:
+                        result = selected_tool.invoke(tool_args)
+                        result_str = str(result)
+                        
+                        logger.info(f"Tool Result: {result_str[:100]}...")
+                        chat_logger.log_interaction("Tool", result_str[:1000] + "..." if len(result_str) > 1000 else result_str, metadata=tool_name)
+                        
+                        # Add to Cycle History
+                        cycle_history += f"\nStep {current_step}:\nAction: {tool_name}\nResult: {result_str[:500]}...\n"
+                        
+                        # Auto-Memory: Persist context immediately (safe append)
+                        try:
+                            memory_entry = f"Step {current_step} Action: {tool_name} | Result: {result_str[:200]}..."
+                            state_manager.update({"short_term_memory": [memory_entry]})
+                        except Exception as e:
+                            logger.error(f"Failed to auto-update memory: {e}")
+                            
+                        current_step += 1
+                        final_result = result
+                        
+                    except Exception as tool_err:
+                        error_msg = f"Tool execution failed: {tool_err}"
+                        logger.error(error_msg)
+                        cycle_history += f"\nStep {current_step}:\nAction: {tool_name}\nResult: {error_msg}\n"
+                        current_step += 1
+                else:
+                    msg = f"Tool {tool_name} not found."
+                    logger.warning(msg)
+                    cycle_history += f"\nStep {current_step}:\nAction: {tool_name}\nResult: {msg}\n"
+                    current_step += 1
+                    
+        except Exception as e:
+            logger.error(f"Planner Step {current_step} failed: {e}")
+            cycle_history += f"\nStep {current_step} Error: {e}\n"
+            current_step += 1
+
+    return {"status": "success", "steps_executed": current_step, "final_result": final_result}
