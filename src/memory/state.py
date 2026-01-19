@@ -24,7 +24,8 @@ class SystemState(BaseModel):
     current_goal: str = "Idle"
     active_project: Optional[str] = None
     pdca_stage: str = Field(default="Plan", description="Current stage of PDCA cycle: Plan, Do, Check, Act")
-    
+    working_context: Optional[str] = None
+
     # Improved Memory
     short_term_memory: List[str] = Field(default_factory=list)
     memory_summary: str = Field(default="", description="Compressed summary of past events and context.")
@@ -39,7 +40,7 @@ class SystemState(BaseModel):
 class StateManager:
     def __init__(self) -> None:
         self.state_file = STATE_FILE
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._ensure_state_file()
 
     def _lock_file(self, f):

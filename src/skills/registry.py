@@ -1,6 +1,6 @@
 from typing import List, Any
 from langchain_core.tools import BaseTool
-from src.skills.native.fs_tools import read_file, write_file, list_directory
+from src.skills.native.fs_tools import read_file, write_file, list_directory, replace_in_file, append_to_file
 from src.skills.native.sys_tools import update_state, create_change_request
 from src.skills.native.knowledge_tools import knowledge_search
 from src.skills.native.analysis_tools import scan_workspace
@@ -18,6 +18,8 @@ def get_all_tools() -> List[BaseTool]:
         remove_completed_tasks,
         read_file,
         write_file,
+        replace_in_file,
+        append_to_file,
         list_directory,
         update_state,
         create_change_request,

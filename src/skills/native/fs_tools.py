@@ -76,6 +76,46 @@ def write_file(path: str, content: str) -> str:
         return f"Error writing file: {e}"
 
 @tool
+def replace_in_file(path: str, old_text: str, new_text: str) -> str:
+    """
+    Replaces the first occurrence of old_text with new_text in a file.
+    Useful for incremental edits without overwriting the whole file.
+    Args:
+        path: Path to the file.
+        old_text: The text segment to replace (must match exactly).
+        new_text: The new text segment.
+    """
+    try:
+        safe_path = PathGuard.check_write(_resolve_workspace_path(path))
+        if not safe_path.exists():
+            return f"Error: File {path} does not exist."
+            
+        content = safe_path.read_text(encoding='utf-8')
+        if old_text not in content:
+            return f"Error: old_text not found in {safe_path}. Please check whitespace and exact matching."
+            
+        # Only replace the first occurrence to be safe
+        new_content = content.replace(old_text, new_text, 1)
+        safe_path.write_text(new_content, encoding='utf-8')
+        return f"Successfully replaced content in {safe_path}"
+    except Exception as e:
+        return f"Error replacing content: {e}"
+
+@tool
+def append_to_file(path: str, content: str) -> str:
+    """Appends content to the end of a file."""
+    try:
+        safe_path = PathGuard.check_write(_resolve_workspace_path(path))
+        if not safe_path.exists():
+            return f"Error: File {path} does not exist."
+            
+        with open(safe_path, 'a', encoding='utf-8') as f:
+            f.write(content)
+        return f"Successfully appended to {safe_path}"
+    except Exception as e:
+        return f"Error appending to file: {e}"
+
+@tool
 def list_directory(path: str = ".") -> str:
     """Lists files and directories in the given path within workspace."""
     try:
