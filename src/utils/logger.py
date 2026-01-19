@@ -14,8 +14,14 @@ class JSONLFormatter(logging.Formatter):
             "module": record.module,
             "function": record.funcName,
         }
+        # Support for structured data passed via extra={"extra_data": ...}
         if hasattr(record, "extra_data"):
             log_data.update(record.extra_data) # type: ignore
+        
+        # Support for specific audit fields passed via extra={"audit_info": ...}
+        if hasattr(record, "audit_info"):
+            log_data["audit"] = record.audit_info # type: ignore
+            
         return json.dumps(log_data, ensure_ascii=False)
 
 def setup_logger(name: str) -> logging.Logger:

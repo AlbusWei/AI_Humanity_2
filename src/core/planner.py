@@ -27,19 +27,18 @@ def build_context(source: str, payload: Dict[str, Any]) -> str:
     context += f"Trigger Source: {source}\n"
     context += f"Payload: {payload}\n"
     
-    # Read inbox if source is file_watcher OR if we are in a heartbeat but inbox has content
-    # This ensures we don't miss inbox content if file_watcher triggered but processing failed or was skipped
+    # Read inbox
+    inbox_content = ""
     inbox_file = WORKSPACE_DIR / "inbox.txt"
     if inbox_file.exists():
         try:
             # Try reading with utf-8 first
             inbox_content = inbox_file.read_text(encoding='utf-8')
         except UnicodeDecodeError:
-            # Fallback to utf-16 (Windows sometimes defaults to this for piped output) or latin-1
+            # Fallback
             try:
                 inbox_content = inbox_file.read_text(encoding='utf-16')
             except UnicodeDecodeError:
-                # Last resort
                 inbox_content = inbox_file.read_text(encoding='latin-1', errors='ignore')
                 
         if inbox_content.strip():
@@ -48,7 +47,22 @@ def build_context(source: str, payload: Dict[str, Any]) -> str:
                 inbox_file.unlink()
             except Exception as e:
                 logger.error(f"Failed to clear inbox: {e}")
-        
+    
+    # --- Behavioral Logic Injection ---
+    # If system is idle and triggered by heartbeat, force a proactive check
+    if source == "system.heartbeat" and state.current_goal == "Idle" and not inbox_content.strip():
+        context += "\n[SYSTEM ALERT]: The system is currently IDLE. Per your Operational Guidelines, you MUST initiate a Self-Assessment.\n"
+        context += "REQUIRED ACTIONS:\n"
+        context += "1. Scan knowledge base (use `knowledge_search` or `fs_tools`).\n"
+        context += "2. Check for incomplete projects in `workspace/projects/`.\n"
+        context += "3. If nothing found, Propose a new project by writing a plan to `workspace/projects/new_project_plan.md` and updating state to 'Planning'.\n"
+        context += "DO NOT RETURN 'wait'. YOU MUST ACT."
+
+    # PDCA Context
+    if state.active_project:
+        context += f"\n[PDCA STATUS]\nActive Project: {state.active_project}\nCurrent Stage: {state.pdca_stage}\n"
+        context += "Guidance: Ensure you complete the current stage before moving to the next. Use `update_state` to track progress."
+
     return context
 
 @shared_task(bind=True)
@@ -69,11 +83,6 @@ def execute_cycle(self, source: str = "unknown", payload: Dict[str, Any] = None)
     llm = get_llm()
     tools = get_all_tools()
     
-    # Simple tool binding (using function calling or ReAct)
-    # For MVP, we can just ask LLM to output JSON and we manually invoke, 
-    # or use LangGraph/LangChain agent.
-    # PRD says "LLM Decide -> Output Schema: JSON".
-    
     system_prompt = f"""
 {persona}
 
@@ -82,16 +91,16 @@ Available Tools: {[t.name for t in tools]}
 
 Output strictly valid JSON with this schema:
 {{
-  "thought": "analysis of the situation...",
+  "thought": "detailed analysis of the situation, referencing PDCA...",
   "decision": "execute_tool",
   "action": {{
       "tool": "tool_name",
       "args": {{ "arg_name": "value" }}
   }}
 }}
-OR if no action needed:
+OR if absolutely no action needed (rare):
 {{
-  "thought": "nothing to do...",
+  "thought": "reasoning for waiting...",
   "decision": "wait",
   "action": null
 }}
@@ -106,6 +115,8 @@ Context:
         ])
         
         content = response.content
+        # Log the raw content for debugging if needed, but we rely on structured logs
+        
         if isinstance(content, str):
             # Clean markdown code blocks if present
             if "```json" in content:
@@ -123,21 +134,10 @@ Context:
                 matches = re.findall(r'\{.*\}', content, re.DOTALL)
                 
                 valid_json = None
-                
-                # If findall returns broad matches, let's try a more specific approach if the broad one fails
-                # The LLM output seems to be multiple JSONs concatenated or separated by newlines
-                
-                # Let's try splitting by '}' and reconstructing
-                # Or just use the last one if multiple are present, as LLM might be "thinking" in JSON steps
-                
-                # Simple heuristic: Look for the JSON that contains "decision"
-                
                 candidates = []
-                # Greedy match might be too greedy. Let's try to parse iteratively
                 
                 try:
                     # Attempt to find substrings that look like our schema
-                    # This is a bit hacky but LLMs are unpredictable
                     idx = 0
                     while idx < len(content):
                         start = content.find('{', idx)
@@ -168,22 +168,27 @@ Context:
                             break
                             
                     if candidates:
-                        # Use the last valid decision
                         decision_data = candidates[-1]
                     else:
-                         # Fallback to previous greedy regex
+                        # Fallback to previous greedy regex
                         match = re.search(r'\{.*\}', content, re.DOTALL)
                         if match:
                             decision_data = json.loads(match.group(0))
                         else:
-                            raise ValueError
+                            raise ValueError("No JSON found")
                 except Exception as e:
-                    # Last ditch effort: if simple json load works, use it
+                    # Last ditch effort
                     try:
                         decision_data = json.loads(content)
                     except:
                         raise ValueError(f"Failed to parse JSON from content: {content[:100]}... Error: {e}")
-            logger.info(f"Decision: {decision_data['thought']}")
+            
+            # --- IMPROVED LOGGING ---
+            logger.info(f"Thought: {decision_data.get('thought')}")
+            if decision_data.get('decision') == 'execute_tool':
+                logger.info(f"Decision: Execute Tool '{decision_data.get('action', {}).get('tool')}'")
+            else:
+                logger.info(f"Decision: Wait")
             
             result = None
             if decision_data.get("decision") == "execute_tool":
@@ -202,7 +207,6 @@ Context:
                             
                             # If tool was write_file, ensure we return the path so next steps know
                             if tool_name == "write_file" and "Successfully wrote" in str(result):
-                                # Optional: verify file existence
                                 pass
                                 
                         except Exception as tool_err:

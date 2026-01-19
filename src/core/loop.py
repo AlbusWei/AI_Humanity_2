@@ -38,7 +38,7 @@ class MainLoop:
                 if self._is_queue_empty():
                     time_since_last = current_time - self.last_heartbeat
                     if time_since_last >= self.heartbeat_interval:
-                        logger.info("System idle, triggering heartbeat...")
+                        logger.info("Heartbeat: Checking for proactive tasks...", extra={"extra_data": {"source": "system.heartbeat"}})
                         # Import here to avoid circular imports if any
                         from src.core.planner import execute_cycle
                         

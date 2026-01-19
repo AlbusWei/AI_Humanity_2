@@ -1,6 +1,6 @@
 import json
 import threading
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 from pathlib import Path
 from pydantic import BaseModel, Field
 from src.core.config import STATE_FILE
@@ -10,6 +10,8 @@ logger = setup_logger("memory.state")
 
 class SystemState(BaseModel):
     current_goal: str = "Idle"
+    active_project: Optional[str] = None
+    pdca_stage: str = Field(default="Plan", description="Current stage of PDCA cycle: Plan, Do, Check, Act")
     short_term_memory: List[str] = Field(default_factory=list)
     last_updated: str = ""
     status: str = "active"
@@ -49,7 +51,11 @@ class StateManager:
                 self.state_file.parent.mkdir(parents=True, exist_ok=True)
                 
                 with open(self.state_file, 'w', encoding='utf-8') as f:
-                    f.write(state.json(indent=2))
+                    # Pydantic V2 compatibility
+                    if hasattr(state, "model_dump_json"):
+                        f.write(state.model_dump_json(indent=2))
+                    else:
+                        f.write(state.json(indent=2))
             except Exception as e:
                 logger.error(f"Failed to save state: {e}")
 

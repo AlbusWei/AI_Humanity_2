@@ -1,23 +1,44 @@
+from typing import Optional, List
 from langchain_core.tools import tool
 from src.memory.state import state_manager
 import json
 
 @tool
-def update_state(updates: str) -> str:
+def update_state(current_goal: Optional[str] = None, 
+                 active_project: Optional[str] = None,
+                 pdca_stage: Optional[str] = None,
+                 short_term_memory: Optional[List[str]] = None,
+                 status: Optional[str] = None,
+                 updates: Optional[str] = None) -> str:
     """
     Updates the system state. 
     Args:
-        updates: A JSON string containing key-value pairs to update in the state.
+        current_goal: The new high-level goal.
+        active_project: The name of the current active project.
+        pdca_stage: Current stage (Plan, Do, Check, Act).
+        short_term_memory: List of recent items/notes.
+        status: System status (active, idle, etc).
+        updates: (Legacy) JSON string of updates.
     """
     try:
-        data = json.loads(updates)
-        if not isinstance(data, dict):
-            return "Error: updates must be a JSON object (dict)."
-        
-        new_state = state_manager.update(data)
+        kwargs = {}
+        if current_goal is not None: kwargs['current_goal'] = current_goal
+        if active_project is not None: kwargs['active_project'] = active_project
+        if pdca_stage is not None: kwargs['pdca_stage'] = pdca_stage
+        if short_term_memory is not None: kwargs['short_term_memory'] = short_term_memory
+        if status is not None: kwargs['status'] = status
+
+        # If the LLM passed a single "updates" argument as a string (legacy behavior), handle it
+        if updates:
+             try:
+                 data = json.loads(updates)
+                 if isinstance(data, dict):
+                     kwargs.update(data)
+             except:
+                 pass
+
+        new_state = state_manager.update(kwargs)
         return f"State updated successfully. Current goal: {new_state.current_goal}"
-    except json.JSONDecodeError:
-        return "Error: Invalid JSON string."
     except Exception as e:
         return f"Error updating state: {e}"
 
