@@ -4,6 +4,7 @@ from src.skills.native.fs_tools import read_file, write_file, list_directory
 from src.skills.native.sys_tools import update_state, create_change_request
 from src.skills.native.knowledge_tools import knowledge_search
 from src.skills.native.analysis_tools import scan_workspace
+from src.skills.native.task_tools import add_task, update_task_status, remove_completed_tasks
 from src.skills.n8n.tools import n8n_invoke, n8n_create_workflow
 
 def get_all_tools() -> List[BaseTool]:
@@ -12,6 +13,9 @@ def get_all_tools() -> List[BaseTool]:
     """
     return [
         scan_workspace, # High priority analysis tool
+        add_task,
+        update_task_status,
+        remove_completed_tasks,
         read_file,
         write_file,
         list_directory,

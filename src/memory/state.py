@@ -1,5 +1,7 @@
 import json
 import threading
+import uuid
+import datetime
 from typing import Dict, Any, List, Optional
 from pathlib import Path
 from pydantic import BaseModel, Field
@@ -8,11 +10,26 @@ from src.utils.logger import setup_logger
 
 logger = setup_logger("memory.state")
 
+class TaskItem(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4())[:8])
+    description: str
+    status: str = "pending"  # pending, in_progress, completed, blocked
+    priority: str = "medium"
+    created_at: str = Field(default_factory=lambda: datetime.datetime.now().isoformat())
+    dependencies: List[str] = Field(default_factory=list)
+
 class SystemState(BaseModel):
     current_goal: str = "Idle"
     active_project: Optional[str] = None
     pdca_stage: str = Field(default="Plan", description="Current stage of PDCA cycle: Plan, Do, Check, Act")
+    
+    # Improved Memory
     short_term_memory: List[str] = Field(default_factory=list)
+    memory_summary: str = Field(default="", description="Compressed summary of past events and context.")
+    
+    # Task Queue
+    tasks: List[TaskItem] = Field(default_factory=list)
+    
     last_updated: str = ""
     status: str = "active"
     metadata: Dict[str, Any] = Field(default_factory=dict)

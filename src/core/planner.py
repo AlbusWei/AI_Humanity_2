@@ -1,4 +1,6 @@
 import json
+import datetime
+import re
 from celery import shared_task
 from typing import Dict, Any, List, Optional
 from langchain_core.messages import SystemMessage, HumanMessage
@@ -20,50 +22,65 @@ def load_persona() -> str:
     except Exception:
         return "You are an AI assistant."
 
+def format_tasks(tasks: List[Any]) -> str:
+    if not tasks:
+        return "No active tasks."
+    
+    # Filter for pending/in_progress
+    pending = [t for t in tasks if t.status in ['pending', 'in_progress']]
+    if not pending:
+        return "No pending tasks."
+        
+    lines = []
+    for t in pending:
+        deps = f" [Depends on: {', '.join(t.dependencies)}]" if t.dependencies else ""
+        lines.append(f"- [{t.id}] ({t.priority.upper()}) {t.status}: {t.description}{deps}")
+    return "\n".join(lines)
+
 def build_context(source: str, payload: Dict[str, Any]) -> str:
     state = state_manager.load_state()
-    # Fix for Pydantic V2
-    state_json = state.model_dump_json() if hasattr(state, "model_dump_json") else state.json()
-    context = f"Current State: {state_json}\n"
-    context += f"Trigger Source: {source}\n"
-    context += f"Payload: {payload}\n"
     
-    # Read inbox
+    # 1. Base State Info
+    context = f"Current Goal: {state.current_goal}\n"
+    context += f"Active Project: {state.active_project}\n"
+    context += f"PDCA Stage: {state.pdca_stage}\n"
+    context += f"Trigger Source: {source}\n"
+    if payload:
+        context += f"Payload: {payload}\n"
+    
+    # 2. Inbox Processing
     inbox_content = ""
     inbox_file = WORKSPACE_DIR / "inbox.txt"
     if inbox_file.exists():
         try:
-            # Try reading with utf-8 first
             inbox_content = inbox_file.read_text(encoding='utf-8')
-        except UnicodeDecodeError:
-            # Fallback
-            try:
-                inbox_content = inbox_file.read_text(encoding='utf-16')
-            except UnicodeDecodeError:
+        except Exception:
+             try:
                 inbox_content = inbox_file.read_text(encoding='latin-1', errors='ignore')
+             except:
+                pass
                 
         if inbox_content.strip():
-            context += f"Inbox Content:\n{inbox_content}\n"
+            context += f"\n<inbox>\n{inbox_content}\n</inbox>\n"
             try:
                 inbox_file.unlink()
             except Exception as e:
                 logger.error(f"Failed to clear inbox: {e}")
+
+    # 3. Heartbeat & Task Logic
+    # Check if there are any tasks that are NOT completed
+    has_pending_tasks = any(t.status in ['pending', 'in_progress'] for t in state.tasks)
     
-    # --- Behavioral Logic Injection ---
-    # If system is idle and triggered by heartbeat, force a proactive check
-    if source == "system.heartbeat" and state.current_goal == "Idle" and not inbox_content.strip():
-        context += "\n[SYSTEM ALERT]: The system is currently IDLE. Per your Operational Guidelines, you MUST initiate a Self-Assessment.\n"
-        context += "REQUIRED ACTIONS:\n"
-        context += "1. Scan knowledge base (use `knowledge_search` or `fs_tools`).\n"
-        context += "2. Check for incomplete projects in `workspace/projects/`.\n"
-        context += "3. If nothing found, Propose a new project by writing a plan to `workspace/projects/new_project_plan.md` and updating state to 'Planning'.\n"
-        context += "DO NOT RETURN 'wait'. YOU MUST ACT."
-
-    # PDCA Context
-    if state.active_project:
-        context += f"\n[PDCA STATUS]\nActive Project: {state.active_project}\nCurrent Stage: {state.pdca_stage}\n"
-        context += "Guidance: Ensure you complete the current stage before moving to the next. Use `update_state` to track progress."
-
+    if source == "system.heartbeat":
+        if has_pending_tasks:
+            context += "\n[SYSTEM ALERT]: Heartbeat triggered. You have pending tasks in your queue.\n"
+            context += "ACTION REQUIRED: Select the next executable task (check dependencies) and execute it.\n"
+            context += "DO NOT perform generic self-assessment. Work on the tasks.\n"
+        elif state.current_goal == "Idle" and not inbox_content.strip():
+            # Only trigger idle check if really nothing to do
+            context += "\n[SYSTEM ALERT]: The system is IDLE and Task Queue is EMPTY.\n"
+            context += "ACTION REQUIRED: Perform a Self-Assessment to find new work or propose a new project.\n"
+    
     return context
 
 @shared_task(bind=True)
@@ -77,13 +94,15 @@ def execute_cycle(self, source: str = "unknown", payload: Dict[str, Any] = None)
     logger.info(f"Starting cycle from source: {source}")
     chat_logger.log_interaction("System", f"Triggered by {source}")
     
-    # 1. Assembly Context
+    # 1. Load Data
     persona = load_persona()
     base_context = build_context(source, payload)
+    state = state_manager.load_state()
     
-    # 2. ReAct Loop
+    # 2. Setup Tools & LLM
     llm = get_llm()
     tools = get_all_tools()
+    tool_names = [t.name for t in tools]
     
     max_steps = 5
     current_step = 0
@@ -91,63 +110,96 @@ def execute_cycle(self, source: str = "unknown", payload: Dict[str, Any] = None)
     final_result = None
     
     while current_step < max_steps:
-        # Build prompt with history
-        system_prompt = f"""
+        # 3. Construct System Prompt (XML Style)
+        
+        # Format Tasks
+        tasks_section = format_tasks(state.tasks)
+        
+        # Format Memory
+        memory_section = f"Summary: {state.memory_summary}\n\nRecent Actions:\n"
+        if state.short_term_memory:
+            memory_section += "\n".join(state.short_term_memory[-10:]) # Keep last 10 lines for prompt
+        else:
+            memory_section += "No recent actions."
+
+        system_prompt = f"""<system_role>
 {persona}
+You are an autonomous intelligent agent. Your goal is to complete tasks efficiently and accurately.
+</system_role>
 
-You are running in a loop. Analyze the context and decide what to do.
-Available Tools: {[t.name for t in tools]}
+<environment>
+Date: {datetime.date.today()}
+Workspace: {WORKSPACE_DIR}
+</environment>
 
-Output strictly valid JSON with this schema:
+<memory>
+{memory_section}
+</memory>
+
+<task_queue>
+{tasks_section}
+</task_queue>
+
+<context>
+{base_context}
+</context>
+
+<cycle_history>
+{cycle_history}
+</cycle_history>
+
+<instructions>
+1. Analyze the <task_queue> and <context>.
+2. If there are pending tasks, pick the highest priority one that is ready (dependencies met).
+3. If the task is complex, use `add_task` to break it down.
+4. Use available tools to execute the task.
+5. If no tasks and system is IDLE, follow the [SYSTEM ALERT] instructions.
+6. Output strictly in JSON format.
+</instructions>
+
+<tools>
+Available: {tool_names}
+</tools>
+
+<output_format>
 {{
-  "thought": "detailed analysis of the situation, referencing PDCA...",
-  "decision": "execute_tool",
+  "thought": "Clear, step-by-step reasoning. Why this action? How does it relate to the goal?",
+  "decision": "execute_tool" | "wait",
   "action": {{
       "tool": "tool_name",
-      "args": {{ "arg_name": "value" }}
+      "args": {{ ... }}
   }}
 }}
-OR if absolutely no action needed (rare) or task is complete:
-{{
-  "thought": "reasoning for waiting...",
-  "decision": "wait",
-  "action": null
-}}
-
-Context:
-{base_context}
-
-Cycle History (ReAct Log):
-{cycle_history}
+</output_format>
 """
         try:
+             # Invoke LLM
             response = llm.invoke([
                 SystemMessage(content=system_prompt),
-                HumanMessage(content="Proceed with the next step.")
+                HumanMessage(content=f"Proceed with Step {current_step + 1}.")
             ])
             
             content = response.content
             
-            # --- JSON Parsing Logic ---
+            # JSON Parsing
             decision_data = None
             if isinstance(content, str):
-                if "```json" in content:
-                    content = content.split("```json")[1].split("```")[0].strip()
-                elif "```" in content:
-                    content = content.split("```")[1].split("```")[0].strip()
+                clean_content = content.strip()
+                if "```json" in clean_content:
+                    clean_content = clean_content.split("```json")[1].split("```")[0].strip()
+                elif "```" in clean_content:
+                    clean_content = clean_content.split("```")[1].split("```")[0].strip()
                 
                 try:
-                    decision_data = json.loads(content)
+                    decision_data = json.loads(clean_content)
                 except json.JSONDecodeError:
-                     # Regex Fallback
-                    import re
-                    match = re.search(r'\{.*\}', content, re.DOTALL)
+                    match = re.search(r'\{.*\}', clean_content, re.DOTALL)
                     if match:
                         decision_data = json.loads(match.group(0))
                     else:
-                        raise ValueError("No JSON found")
-
-            # --- Logging ---
+                        raise ValueError("No JSON found in response")
+            
+            # Logging & Execution
             thought = decision_data.get('thought')
             decision = decision_data.get('decision')
             
@@ -179,7 +231,7 @@ Cycle History (ReAct Log):
                         # Add to Cycle History
                         cycle_history += f"\nStep {current_step}:\nAction: {tool_name}\nResult: {result_str[:500]}...\n"
                         
-                        # Auto-Memory: Persist context immediately (safe append)
+                        # Auto-Memory Update
                         try:
                             memory_entry = f"Step {current_step} Action: {tool_name} | Result: {result_str[:200]}..."
                             state_manager.update({"short_term_memory": [memory_entry]})
