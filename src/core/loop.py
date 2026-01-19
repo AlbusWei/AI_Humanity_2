@@ -17,12 +17,21 @@ class MainLoop:
         """Check if inbox has content."""
         if self.inbox_file.exists():
             try:
-                # Read first few bytes to check if empty
+                # Check size first
                 if self.inbox_file.stat().st_size > 0:
-                    content = self.inbox_file.read_text(encoding='utf-8').strip()
-                    return len(content) > 0
-            except Exception:
-                pass
+                    try:
+                        content = self.inbox_file.read_text(encoding='utf-8').strip()
+                    except UnicodeDecodeError:
+                        # Fallback for Windows ANSI/GBK or other encodings
+                        logger.warning("Inbox file encoding is not UTF-8, trying default encoding.")
+                        content = self.inbox_file.read_text(encoding='mbcs', errors='ignore').strip()
+                    
+                    if len(content) > 0:
+                        # Log detailed content detection
+                        logger.info(f"Inbox content detected ({len(content)} chars): {content[:50]}...")
+                        return True
+            except Exception as e:
+                logger.error(f"Error checking inbox: {e}")
         return False
 
     def run(self) -> None:

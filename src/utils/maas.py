@@ -14,7 +14,7 @@ def get_llm(model_type: str = "fast") -> BaseChatModel:
     if model_type == "complex":
         model = os.getenv("COMPLEX_MODEL", "gemini-3-pro-preview")
     else:
-        model = os.getenv("FAST_MODEL", os.getenv("LLM_MODEL", "gemini-2.5-flash"))
+        model = os.getenv("FAST_MODEL", os.getenv("LLM_MODEL", "gemini-3-flash-preview"))
     
     # 2. Check if it's a Gemini model
     if model.lower().startswith("gemini"):

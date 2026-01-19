@@ -59,7 +59,13 @@ def read_inbox() -> str:
         return "Inbox is empty."
     
     try:
-        content = inbox_file.read_text(encoding='utf-8').strip()
+        content = ""
+        try:
+            content = inbox_file.read_text(encoding='utf-8').strip()
+        except UnicodeDecodeError:
+             # Fallback for Windows ANSI/GBK
+            content = inbox_file.read_text(encoding='mbcs', errors='ignore').strip()
+
         if not content:
             return "Inbox is empty."
         
@@ -125,6 +131,17 @@ def reason_node(state: AgentState):
     task_board = format_tasks()
     sys_state = state_manager.load_state()
     
+    # Format Memory Section
+    memory_section = ""
+    if sys_state.memory_summary:
+        memory_section += f"Long-term Summary:\n{sys_state.memory_summary}\n\n"
+    
+    if sys_state.short_term_memory:
+        recent_memories = sys_state.short_term_memory[-10:] # Show last 10 items
+        memory_section += "Short-term Memory (Recent Events):\n" + "\n".join(recent_memories)
+    else:
+        memory_section += "Short-term Memory: (Empty)"
+
     system_prompt = f"""<system_role>
 {persona}
 </system_role>
@@ -137,7 +154,12 @@ Working Directory: {WORKSPACE_DIR}
 <status>
 Current Goal: {sys_state.current_goal}
 Active Project: {sys_state.active_project}
+Working Context: {sys_state.working_context or "None"}
 </status>
+
+<memory>
+{memory_section}
+</memory>
 
 <task_whiteboard>
 {task_board}
@@ -149,7 +171,8 @@ Active Project: {sys_state.active_project}
 3. 如果有 'in_progress' 的任务，请执行它（使用相关工具）。
 4. 如果没有任务，或者任务都已完成，请根据 Persona 自主创建新任务 (manage_tasks action='add')。
 5. 任务完成后，务必将状态更新为 'completed'。
-6. **请使用中文进行思考和回复**。
+6. 当 Short-term Memory 积累较多时，请主动调用 summarize_memory 工具进行整理。
+7. **请使用中文进行思考和回复**。
 </instructions>
 """
     
@@ -230,12 +253,20 @@ def run_agent_cycle(source: str = "loop"):
                         if isinstance(msg, AIMessage):
                             # Log Content (Thought)
                             if msg.content:
-                                chat_logger.log_interaction("Thought", msg.content)
+                                # 为Thought日志添加更多上下文信息
+                                thought_content = f"Thought: {msg.content}"
+                                chat_logger.log_interaction("Thought", thought_content)
+                                # Update Short-term Memory
+                                timestamp = datetime.now().strftime("%H:%M:%S")
+                                state_manager.update({"short_term_memory": [f"[{timestamp}] AI Thought: {msg.content[:200]}..."]})
                             
                             # Log Tool Calls (Decision)
                             if msg.tool_calls:
                                 for tc in msg.tool_calls:
                                     chat_logger.log_interaction("Decision", f"Call Tool: `{tc['name']}`\nArgs: `{json.dumps(tc['args'], ensure_ascii=False)}`")
+                                    # Update Short-term Memory
+                                    timestamp = datetime.now().strftime("%H:%M:%S")
+                                    state_manager.update({"short_term_memory": [f"[{timestamp}] AI Call: {tc['name']}"]})
 
                 if key == "tools":
                      # value['messages'] would be a list of ToolMessage
@@ -247,9 +278,22 @@ def run_agent_cycle(source: str = "loop"):
                              
                              # Full log to chat history
                              chat_logger.log_interaction("Tool", f"Result ({msg.name}):\n```\n{msg.content}\n```")
+                             
+                             # Update Short-term Memory
+                             timestamp = datetime.now().strftime("%H:%M:%S")
+                             # Only store a brief snippet to save token space
+                             mem_content = msg.content[:200].replace("\n", " ") + "..." if len(msg.content) > 200 else msg.content.replace("\n", " ")
+                             state_manager.update({"short_term_memory": [f"[{timestamp}] Tool Result ({msg.name}): {mem_content}"]})
                 
+                if key == "planner":
+                    # Log final response (if any)
+                    for msg in value.get("messages", []):
+                        if isinstance(msg, AIMessage):
+                            chat_logger.log_interaction("Response", msg.content)
+                            
     except Exception as e:
         logger.error(f"Agent cycle failed: {e}")
+        chat_logger.log_interaction("Error", f"Cycle Failed: {e}")
 
 if __name__ == "__main__":
     # Test run

@@ -37,3 +37,4 @@ workspace/.humanity/index/*.db
 .vscode/
 *.swp
 .trae/
+workspace_backup/
