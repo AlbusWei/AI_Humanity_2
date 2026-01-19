@@ -5,6 +5,7 @@ from src.skills.native.sys_tools import update_state, create_change_request
 from src.skills.native.knowledge_tools import knowledge_search
 from src.skills.native.analysis_tools import scan_workspace
 from src.skills.native.task_tools import add_task, update_task_status, remove_completed_tasks
+from src.skills.native.shell_tools import run_shell_cmd
 from src.skills.n8n.tools import n8n_invoke, n8n_create_workflow
 
 def get_all_tools() -> List[BaseTool]:
@@ -13,6 +14,7 @@ def get_all_tools() -> List[BaseTool]:
     """
     return [
         scan_workspace, # High priority analysis tool
+        run_shell_cmd,  # Shell commands (mkdir, cp, etc.)
         add_task,
         update_task_status,
         remove_completed_tasks,

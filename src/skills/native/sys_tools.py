@@ -9,10 +9,11 @@ def update_state(current_goal: Optional[str] = None,
                  pdca_stage: Optional[str] = None,
                  short_term_memory: Optional[List[str]] = None,
                  status: Optional[str] = None,
+                 working_context: Optional[str] = None,
                  updates: Optional[str] = None) -> str:
     """
     Updates the system state. Pass fields to update as keyword arguments.
-    Example: update_state(current_goal="New Goal", pdca_stage="Plan")
+    Example: update_state(current_goal="New Goal", pdca_stage="Plan", working_context="Exploring new ideas")
     """
     try:
         kwargs = {}
@@ -20,6 +21,7 @@ def update_state(current_goal: Optional[str] = None,
         if active_project is not None: kwargs['active_project'] = active_project
         if pdca_stage is not None: kwargs['pdca_stage'] = pdca_stage
         if short_term_memory is not None: kwargs['short_term_memory'] = short_term_memory
+        if working_context is not None: kwargs['working_context'] = working_context
         if status is not None: kwargs['status'] = status
 
         # If the LLM passed a single "updates" argument as a string (legacy behavior), handle it
