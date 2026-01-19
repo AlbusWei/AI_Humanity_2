@@ -12,7 +12,7 @@
 1.  **Prompt Driven Behavior**：Python 代码只负责“大脑运转的生理机制”（如循环、记忆提取），而“大脑在想什么”完全由 `system/persona.md` 和 `workspace/.humanity/` 里的文件/prompt模版决定。
 2.  **IO Bus First**：不开发复杂的 Web UI。它的交互界面就是它使用的工具：邮箱、飞书、Telegram、文件系统（Inbox/Outbox）。
 3.  **Transparency & Logs**：由于缺乏即时 UI，**结构化日志（JSONL）** 和 **人类可读日志（Markdown Journal）** 是系统的生命线。
-4.  **Robustness**：采用 **Celery + Redis 异步任务队列**，确保进程重启后任务不丢失，单任务失败不卡死主循环。
+4.  **Robustness & Agility**：采用 **LangGraph** 进行智能体编排，基于 **任务白板（Task Whiteboard）** 进行动态规划，移除传统刚性消息队列，支持灵活的任务变更。
 
 ---
 
@@ -32,14 +32,14 @@ graph TD
 
     subgraph IO_Layer [IO 总线层]
         Listener[事件监听器 (Watchdog/Webhooks)]
-        Router[消息路由]
+        Inbox[Inbox (inbox.txt)]
         Sender[发送适配器]
     end
 
     subgraph Core_Runtime [核心运行时]
-        Loop[主循环 (Heartbeat)]
-        Queue[任务队列 (Redis)]
-        Planner[规划器 (LLM Decision)]
+        Loop[主循环 (Single Process Loop)]
+        Agent[Planner Agent (LangGraph)]
+        Whiteboard[任务白板 (Task List in State)]
         Executor[执行器 (Skill Invoker)]
     end
 
@@ -50,65 +50,49 @@ graph TD
         System[系统配置 (Persona/Constitution)]
     end
 
-    External_World <--> IO_Layer
-    IO_Layer --> Queue
-    Loop --> Queue
-    Queue --> Planner
-    Planner --> Executor
-    Executor --> IO_Layer
-    Executor --> Memory_Space
+    External_World --写入--> IO_Layer
+    IO_Layer --读取--> Loop
+    Loop --触发--> Agent
+    Agent --管理--> Whiteboard
+    Agent --决策--> Executor
+    Executor --操作--> IO_Layer
+    Executor --读写--> Memory_Space
 ```
 
 ### 2.2 关键技术选型
 *   **语言**: Python 3.10+
-*   **LLM 编排**: **LangChain Core** (用于 Tool 封装和 LLM 接口标准化) + **LangGraph** (用于构建复杂的内部思考流，但主循环保持简单 Python loop)。
-*   **数据库和持久化**: **SQLite** 
-*   **任务队列**: **Celery + redis** (不重新造轮子，健壮可扩展)。
-*   **知识管理**: **EFKA (Embed-Free Knowledge Agent)** 思想实现的本地索引（基于关键词+元数据的倒排索引），辅以飞书知识库 API。
-*   **工作流/技能**: **Native Python Tools** + **N8N Webhooks**。
-*   **IO**: `watchdog` (文件监控), `lark-oapi` (飞书), `imap_tools` (邮件)。
+*   **智能体编排**: **LangGraph** (用于构建 Planner Agent，管理 Think/Act/Reflect 循环)。
+*   **任务管理**: **LLM-Driven Task Whiteboard** (存储在 `state.json` 中的动态列表，无刚性队列)。
+*   **数据库和持久化**: **SQLite** + **JSON** (State)。
+*   **知识管理**: **EFKA (Embed-Free Knowledge Agent)** 思想实现的本地索引。
+*   **IO**: `watchdog` (文件监控), `imap_tools` (邮件)。
 
 ---
 
 ## 3. 核心模块详细设计
 
-### 3.1 Core Runtime：主循环与队列 (The Heart)
+### 3.1 Core Runtime：主循环 (The Heart)
 
-**设计意图**：确保系统像心脏一样跳动，不会因为某个任务报错而停止。
+**设计意图**：一个轻量级的单进程循环，负责感知环境并唤醒大脑。
 
-*   **Task Queue (Celery)**：
-    *   **架构**：基于 Redis Broker 的 Celery 分布式任务队列。
-    *   **持久化**：所有生成的任务提交至 Redis Broker，支持 ACK 机制。
 *   **Main Loop 逻辑**：
-    1.  **Monitor**：始终监听系统事件与 Celery Worker 状态。
-    2.  **Execute**：如果有可执行事件（状态为'pending'），取出一个（最高优先级、最早入队），交给 `Executor`。
-    3.  **Heartbeat**：如果系统空闲，且距离上次心跳超过 `N` 秒 -> 触发 `System.Heartbeat` 事件，强制 Planner 思考“我现在该干什么”。
-    4.  **Sleep**：休眠（如 1s），避免空转。
+    1.  **Sense (感知)**：检查 `inbox.txt` 是否有新内容。
+    2.  **Wake (唤醒)**：如果 Inbox 有内容 或 达到心跳时间，调用 `Planner Agent`。
+    3.  **Sleep (休眠)**：短暂休眠，避免空转。
 
-### 3.2 Planner：通用规划器 (The Brain)
+### 3.2 Planner Agent：通用规划器 (The Brain)
 
-**设计意图**：实现“通用性”。它不写死逻辑，而是动态组装 Prompt。
+**设计意图**：基于 LangGraph 实现的 ReAct 循环，拥有对“任务白板”的完全控制权。
 
-*   **Context Assembly (上下文组装)**：
-    *   **Persona**: 读取 `system/persona.md` (或缓存摘要)。
-    *   **State**: 读取 `state.json` (当前状态、短期目标、任务摘要)。
-    *   **Focus**: 读取 `workspace/.humanity/focus/*.md` (当前关注的上下文)。
-    *   **Environment**: 最近的 IO 消息、文件变化摘要。
-*   **Decision Making (决策)**：
-    *   调用 LLM (via LangChain ChatModel)。
-    *   **Model Selection Strategy**:
-        *   **Fast Model (Default)**: Uses `gemini-3-flash-preview` for routine tasks, context assembly, and quick decisions to optimize cost and latency.
-        *   **Complex Model**: Uses `gpt-5.2` (or `gemini-3-pro`) for high-complexity reasoning, coding, or ambiguous tasks. The Planner selects the model based on task complexity indicators.
-    *   **Output Schema**: 强制 JSON 输出。
-        ```json
-        {
-          "thought": "分析当前情况...",
-          "decision": "enqueue_task | execute_direct_action",
-          "new_tasks": [{"type": "...", "payload": {...}}], // if enqueue
-          "action": {"tool": "...", "args": {...}} // if direct action
-        }
-        ```
-*   **自主原则体现**：Planner 唯一的硬编码逻辑是“维持熵减循环”，具体生成什么任务完全取决于 Persona 的定义。
+*   **LangGraph Structure**:
+    *   **State**: 包含 `messages`, `system_state`, `inbox_content`。
+    *   **Nodes**:
+        *   **Reasoning Node**: LLM 分析当前状态、Inbox 内容和任务白板。决定是 `manage_tasks` (修改白板) 还是 `execute_task` (执行当前任务)。
+        *   **Tools Node**: 执行具体的工具调用。
+*   **Task Whiteboard (任务白板)**:
+    *   不再是 FIFO 队列，而是一个列表。
+    *   LLM 可以根据当前情况决定：插队新任务、删除过时任务、修改现有任务参数。
+    *   工具: `task_manager` (支持 add, update, delete, reorder)。
 
 ### 3.3 Executor & Skills：技能系统 (The Hands)
 
@@ -118,7 +102,7 @@ graph TD
     *   基于 `langchain_core.tools.BaseTool` 进行封装。
     *   **Native Skills**:
         *   `FileSystemTools`: CRUD, List, Search (受限于 Workspace)。
-        *   `CommunicationTools`: Send Email, Reply Feishu.
+        *   `TaskTools`: LLM 专用的任务管理工具。
         *   `SystemTools`: Update State, Manage Queue, **Create Change Request**.
     *   **N8N Skills**:
         *   这是一个特殊的 Tool，名为 `N8NWorkflowInvoker`。
@@ -130,31 +114,25 @@ graph TD
 ### 3.4 Knowledge：EFKA 模式知识管理 (The Memory)
 
 **设计意图**：在 MVP 阶段不引入重型向量库，利用文件系统本身作为知识库，通过高效索引实现检索。
-项目地址：https://github.com/Harryoung/efka
 
 *   **EFKA (Embed-Free Knowledge Agent) 实现**：
-    *   **Indexer (索引器)**：后台进程或定时任务。扫描 `workspace/knowledge/` 和 `workspace/projects/`。
+    *   **Indexer (索引器)**：扫描 `workspace/knowledge/` 和 `workspace/projects/`。
     *   **Index Store (SQLite)**：
         *   `files (path, mtime, hash)`
         *   `metadata (file_path, title, summary, keywords, tags)`
         *   `inverted_index (keyword, file_paths)`
     *   **Search Tool**：
-        *   `knowledge_search(query)`: LLM 先将 query 转化为关键词，查倒排索引，返回 Top N 文档的 Summary。
-        *   AI 根据 Summary 决定是否读取全文 (`fs.read`)。
-*   **External Knowledge (飞书)**：
-    *   作为一种特殊的 Skill：`feishu_wiki_search(query)`。通过 RAG API 获取外部知识。
+        *   `knowledge_search(query)`: LLM 先将 query 转化为关键词，查倒排索引。
 
 ### 3.5 IO Bus：输入输出总线 (The Senses)
 
-**设计意图**：解耦。核心系统不关心消息来自哪里。
+**设计意图**：文件即接口。
 
-*   **Input Adapters**:
-    *   `FileWatcher`: 心跳事件时发现 `inbox.txt` 变动 -> 生成 `Event(source=file)`.
-    *   `EmailPoller`: 轮询 IMAP -> 生成 `Event(source=email)`.
-    *   `FeishuWebhook`: 接收 HTTP 回调 -> 生成 `Event(source=feishu)`.
-    *   所有 Adapter 将数据标准化为 `Event` 对象，存入 `Queue` (作为高优先级任务)。
-*   **Output Adapters**:
-    *   `Skill` 调用发送接口时，通过 Router 分发到具体渠道（SMTP / Feishu API）。
+*   **Input**:
+    *   所有外部输入（邮件、Webhooks）最终都追加写入 `workspace/inbox.txt`。
+    *   格式: `[Timestamp] [Source]: Content`
+*   **Output**:
+    *   AI 通过写入 `workspace/outbox.txt` 或调用 `send_email` 工具对外发送消息。
 
 ---
 
@@ -164,13 +142,11 @@ graph TD
 /ai_humanity
   /src
     /core
-      loop.py           # 主循环 (Consumer)
-      planner.py        # 决策大脑 (Prompt Builder)
-      celery_app.py     # Celery 应用配置
+      loop.py           # 主循环 (Main Entry)
+      planner.py        # 决策大脑 LangGraph Agent 定义
       governance.py     # 权限与边界检查
     /io_bus
-      /adapters         # Email, Feishu, File 适配器
-      router.py         # 消息路由
+      /adapters         # Email, File, Feishu 适配器
     /memory
       state.py          # State.json 管理
       efka_indexer.py   # 本地知识索引 (EFKA)

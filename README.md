@@ -6,6 +6,7 @@ AI Humanity 是一个基于数字物种（Digital Species）理念构建的自�
 - **Subjectivity**: 拥有独立人格和使命。
 - **Prompt Driven**: 行为完全由 Prompt 定义。
 - **IO Bus**: 通过文件和网络与世界交互。
+- **Autonomous Agent**: 基于 LangGraph 的自主智能体，拥有任务白板和决策能力。
 
 ## 快速开始
 
@@ -16,15 +17,9 @@ cp .env.example .env
 # 配置 .env 中的 API Key
 ```
 
-### 2. 启动 Redis
-确保本地运行了 Redis 服务。
+### 2. 启动主程序
 
-### 3. 启动 Celery Worker
-```bash
-celery -A src.core.celery_app worker --loglevel=info -P solo
-```
 
-### 4. 启动主循环
 ```bash
 python -m src.core.loop
 ```

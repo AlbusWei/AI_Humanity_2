@@ -19,6 +19,3 @@ INDEX_DIR = HUMANITY_DIR / "index"
 
 INBOX_FILE = WORKSPACE_DIR / "inbox.txt"
 OUTBOX_FILE = WORKSPACE_DIR / "outbox.txt"
-
-# Redis Config
-REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")

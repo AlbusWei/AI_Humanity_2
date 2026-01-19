@@ -12,16 +12,8 @@
 
 ## Running the System
 
-### 1. Start Redis
-Ensure Redis is running on default port.
-
-### 2. Start Celery Worker
-```bash
-celery -A src.core.celery_app worker --loglevel=info -P solo
-```
-*Note: On Windows, `-P solo` or `-P gevent` is required.*
-
-### 3. Start Main Loop
+### Start Main Loop
+The system runs in a single process. Just execute:
 ```bash
 python -m src.core.loop
 ```
@@ -36,3 +28,5 @@ pytest
 - Follow strict typing (mypy).
 - Use `PathGuard` for all file IO.
 - Update `system/persona.md` via Change Request only.
+- **LangGraph**: The core logic is in `src/core/planner.py`.
+- **Tasks**: Tasks are managed in `state.json` via LLM tools.

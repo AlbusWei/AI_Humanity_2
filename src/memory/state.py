@@ -157,5 +157,26 @@ class StateManager:
                 return True
             return False
 
+    def add_task(self, description: str, priority: str = "medium", dependencies: List[str] = None) -> str:
+        with self._lock:
+            state = self.load_state()
+            new_task = TaskItem(description=description, priority=priority, dependencies=dependencies or [])
+            state.tasks.append(new_task)
+            self.save_state(state)
+            return new_task.id
+
+    def delete_task(self, task_id: str) -> bool:
+        with self._lock:
+            state = self.load_state()
+            initial_len = len(state.tasks)
+            state.tasks = [t for t in state.tasks if t.id != task_id]
+            if len(state.tasks) < initial_len:
+                self.save_state(state)
+                return True
+            return False
+
+    def get_tasks(self) -> List[TaskItem]:
+        return self.load_state().tasks
+
 # Global instance
 state_manager = StateManager()

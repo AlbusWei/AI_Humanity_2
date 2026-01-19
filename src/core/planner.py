@@ -1,316 +1,256 @@
 import json
-import datetime
-import re
-from celery import shared_task
-from typing import Dict, Any, List, Optional
-from langchain_core.messages import SystemMessage, HumanMessage
+import operator
+from typing import Annotated, Sequence, TypedDict, List, Dict, Any, Union
+from datetime import datetime
+
+from langchain_core.messages import BaseMessage, SystemMessage, HumanMessage, ToolMessage, AIMessage
+from langchain_core.tools import tool
+from langchain_core.utils.function_calling import convert_to_openai_function
+from langgraph.graph import StateGraph, END
+from langgraph.prebuilt import ToolNode
+
 from src.utils.maas import get_llm
 from src.utils.logger import setup_logger
 from src.utils.chat_logger import chat_logger
 from src.memory.state import state_manager
 from src.core.config import SYSTEM_DIR, WORKSPACE_DIR
 from src.skills.registry import get_all_tools
-from src.core.reviewer import reviewer
-from src.core.memory_manager import memory_manager
 
 logger = setup_logger("core.planner")
 
-def load_persona() -> str:
-    persona = "你是一个AI助手。"
-    instructions = ""
+# --- 1. Tools Definition ---
+
+@tool
+def manage_tasks(action: str, description: str = "", task_id: str = "", priority: str = "medium", status: str = "") -> str:
+    """
+    管理任务白板（Task Whiteboard）。
+    Args:
+        action: 操作类型 - 'add' (新增), 'delete' (删除), 'update_status' (更新状态)
+        description: 任务描述 (仅 add 时需要)
+        task_id: 任务ID (delete/update_status 时需要)
+        priority: 优先级 (仅 add 时可选: high/medium/low)
+        status: 新状态 (仅 update_status 时需要: pending/in_progress/completed)
+    """
+    try:
+        logger.info(f"Tool Call: manage_tasks(action={action}, task_id={task_id}, priority={priority})")
+        if action == "add":
+            tid = state_manager.add_task(description, priority)
+            return f"Task added with ID: {tid}"
+        elif action == "delete":
+            if not task_id:
+                return "Error: task_id required for delete"
+            success = state_manager.delete_task(task_id)
+            return "Task deleted" if success else "Task not found"
+        elif action == "update_status":
+            if not task_id or not status:
+                return "Error: task_id and status required"
+            success = state_manager.update_task_status(task_id, status)
+            return f"Task {task_id} status updated to {status}" if success else "Task not found"
+        else:
+            return f"Unknown action: {action}"
+    except Exception as e:
+        return f"Error managing tasks: {str(e)}"
+
+@tool
+def read_inbox() -> str:
+    """读取 Inbox 中的新消息。读取后会清空 Inbox。"""
+    inbox_file = WORKSPACE_DIR / "inbox.txt"
+    if not inbox_file.exists():
+        return "Inbox is empty."
     
+    try:
+        content = inbox_file.read_text(encoding='utf-8').strip()
+        if not content:
+            return "Inbox is empty."
+        
+        # Clear inbox after reading
+        inbox_file.write_text("", encoding='utf-8')
+        return f"Inbox Content:\n{content}"
+    except Exception as e:
+        return f"Error reading inbox: {e}"
+
+@tool
+def summarize_memory() -> str:
+    """
+    整理记忆：将短期记忆压缩进长期记忆摘要。
+    当你完成了重要任务，或者觉得最近发生的事情太多需要总结时，调用此工具。
+    """
+    from src.core.memory_manager import memory_manager
+    try:
+        memory_manager.consolidate()
+        return "Memory consolidated successfully."
+    except Exception as e:
+        return f"Error consolidating memory: {e}"
+
+# --- 2. Graph State ---
+
+class AgentState(TypedDict):
+    messages: Annotated[Sequence[BaseMessage], operator.add]
+    
+# --- 3. Nodes ---
+
+def load_context() -> str:
+    """Load Persona and other static context."""
+    persona = "你是一个AI助手。"
     try:
         p_path = SYSTEM_DIR / "persona.md"
         if p_path.exists():
             persona = p_path.read_text(encoding='utf-8')
     except Exception:
         pass
+    return persona
 
-    try:
-        i_path = SYSTEM_DIR / "instructions.md"
-        if i_path.exists():
-            instructions = i_path.read_text(encoding='utf-8')
-    except Exception:
-        pass
-        
-    return f"{instructions}\n\n{persona}"
-
-def format_tasks(tasks: List[Any]) -> str:
+def format_tasks() -> str:
+    tasks = state_manager.get_tasks()
     if not tasks:
-        return "No active tasks."
+        return "任务白板为空 (Empty Whiteboard)"
     
-    # Filter for pending/in_progress
-    pending = [t for t in tasks if t.status in ['pending', 'in_progress']]
-    if not pending:
-        return "No pending tasks."
-        
-    lines = []
-    for t in pending:
-        deps = f" [Depends on: {', '.join(t.dependencies)}]" if t.dependencies else ""
-        lines.append(f"- [{t.id}] ({t.priority.upper()}) {t.status}: {t.description}{deps}")
+    lines = ["当前任务白板 (Task Whiteboard):"]
+    for t in tasks:
+        lines.append(f"- [{t.id}] {t.status.upper()} ({t.priority}): {t.description}")
     return "\n".join(lines)
 
-def build_context(source: str, payload: Dict[str, Any]) -> str:
-    state = state_manager.load_state()
-    
-    # 1. Base State Info
-    context = f"当前目标 (Goal): {state.current_goal}\n"
-    context += f"当前项目 (Project): {state.active_project}\n"
-    context += f"PDCA阶段 (Stage): {state.pdca_stage}\n"
-    context += f"触发源 (Source): {source}\n"
-    if payload:
-        context += f"载荷 (Payload): {payload}\n"
-
-    # 2. Knowledge Pointers (知识库索引)
-    kw_dir = WORKSPACE_DIR / "knowledge" / "creative_writing"
-    if kw_dir.exists():
-        files = [f.name for f in kw_dir.glob("*.md")]
-        if files:
-            context += "\n<domain_knowledge_pointers>\n"
-            context += "可用知识库 (creative_writing):\n"
-            for f in files:
-                context += f"- {f}\n"
-            context += "</domain_knowledge_pointers>\n"
-    
-    # 3. Inbox Processing
-    inbox_content = ""
-    inbox_file = WORKSPACE_DIR / "inbox.txt"
-    if inbox_file.exists():
-        try:
-            inbox_content = inbox_file.read_text(encoding='utf-8')
-        except Exception:
-             try:
-                inbox_content = inbox_file.read_text(encoding='latin-1', errors='ignore')
-             except:
-                pass
-                
-        if inbox_content.strip():
-            context += f"\n<inbox>\n{inbox_content}\n</inbox>\n"
-            try:
-                inbox_file.write_text("", encoding='utf-8')
-            except Exception as e:
-                logger.error(f"Failed to clear inbox: {e}")
-
-    # 4. Heartbeat & Task Logic
-    # Check if there are any tasks that are NOT completed
-    has_pending_tasks = any(t.status in ['pending', 'in_progress'] for t in state.tasks)
-    
-    if source == "system.heartbeat":
-        if has_pending_tasks:
-            context += "\n[系统提醒]: 心跳触发。任务队列中有待处理任务。\n"
-            context += "行动要求: 选择下一个可执行任务（检查依赖关系）并执行它。\n"
-            context += "注意: 不要进行通用的自我评估，直接处理任务。\n"
-        elif state.current_goal == "Idle" and not inbox_content.strip():
-            # Only trigger idle check if really nothing to do
-            context += "\n[系统提醒]: 系统处于空闲状态 (IDLE) 且任务队列为空。\n"
-            context += "行动要求: 执行自我评估 (Self-Assessment) 以寻找新工作或提出新项目建议。\n"
-    
-    return context
-
-@shared_task(bind=True)
-def execute_cycle(self, source: str = "unknown", payload: Dict[str, Any] = None) -> Dict[str, Any]:
+def reason_node(state: AgentState):
     """
-    The main cognitive cycle implementing a ReAct loop.
-    Enhanced with Reviewer and Memory Manager.
+    The Brain: Decides what to do based on State and Messages.
     """
-    if payload is None:
-        payload = {}
-        
-    logger.info(f"Starting cycle from source: {source}")
-    chat_logger.log_interaction("System", f"Triggered by {source}")
+    logger.info("Planner: Reasoning...")
     
-    # Log the source and payload for debugging
-    logger.debug(f"Cycle source: {source}, payload: {payload}")
+    # 1. Prepare Tools
+    tools = get_all_tools() + [manage_tasks, read_inbox, summarize_memory]
+    llm = get_llm().bind_tools(tools)
     
-    # --- PHASE 0: PRE-CYCLE MAINTENANCE ---
-    # 1. Consolidate Memory if needed
-    try:
-        memory_manager.consolidate()
-    except Exception as e:
-        logger.error(f"Memory consolidation failed: {e}")
-
-    # 2. Independent Review (Reviewer)
-    review_feedback = ""
-    try:
-        review_feedback = reviewer.review()
-        if review_feedback:
-            logger.info(f"Reviewer Feedback: {review_feedback}")
-            chat_logger.log_interaction("Reviewer", review_feedback)
-    except Exception as e:
-        logger.error(f"Reviewer execution failed: {e}")
-
-    # --- PHASE 1: LOAD DATA ---
-    persona = load_persona()
-    base_context = build_context(source, payload)
-    state = state_manager.load_state()
+    # 2. Build Prompt
+    persona = load_context()
+    task_board = format_tasks()
+    sys_state = state_manager.load_state()
     
-    # --- PHASE 2: SETUP TOOLS & LLM ---
-    llm = get_llm()
-    tools = get_all_tools()
-    tool_names = [t.name for t in tools]
-    
-    max_steps = 10
-    current_step = 0
-    cycle_history = ""
-    final_result = None
-    
-    while current_step < max_steps:
-        # Reload state to get latest task updates
-        state = state_manager.load_state()
-
-        # --- PHASE 3: CONSTRUCT SYSTEM PROMPT ---
-        
-        # Format Tasks
-        tasks_section = format_tasks(state.tasks)
-        
-        # Format Memory
-        memory_section = f"摘要 (Summary): {state.memory_summary}\n\n最近操作 (Recent Actions):\n"
-        if state.short_term_memory:
-            memory_section += "\n".join(state.short_term_memory[-10:]) # Keep last 10 lines for prompt
-        else:
-            memory_section += "无最近操作。"
-
-        # Inject Review Feedback if present
-        review_section = ""
-        if review_feedback:
-            review_section = f"\n<reviewer_feedback>\n[来自审查者的反馈 - 请高度重视]:\n{review_feedback}\n</reviewer_feedback>\n"
-
-        system_prompt = f"""<system_role>
+    system_prompt = f"""<system_role>
 {persona}
 </system_role>
 
 <environment>
-日期: {datetime.date.today()}
-工作区: {WORKSPACE_DIR}
+Date: {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+Working Directory: {WORKSPACE_DIR}
 </environment>
 
-<memory>
-{memory_section}
-</memory>
+<status>
+Current Goal: {sys_state.current_goal}
+Active Project: {sys_state.active_project}
+</status>
 
-{review_section}
-
-<task_queue>
-{tasks_section}
-</task_queue>
-
-<context>
-{base_context}
-</context>
-
-<cycle_history>
-{cycle_history}
-</cycle_history>
+<task_whiteboard>
+{task_board}
+</task_whiteboard>
 
 <instructions>
-1. 分析 <task_queue>, <context> 以及 <reviewer_feedback> (如果有)。
-2. 如果审查者 (Reviewer) 指出了错误或遗漏，优先修正这些问题。
-3. 如果有待处理（pending）任务，选择优先级最高且准备就绪（依赖满足）的任务;同时使用 `update_task_status` 将其状态修改为进行中'in-progress'。
-4. 如果任务复杂，使用 `add_task` 进行拆解。
-5. 使用可用工具执行任务。
-6. **关键**: 任务完成后，必须使用 `update_task_status` 将其标记为 'completed'。
-7. 如果无任务且系统空闲 (IDLE)，请遵循 [系统提醒] 的指示。
-8. 输出必须严格遵循 JSON 格式。
+1. 你的核心目标是根据 Persona 和 任务白板 推动工作。
+2. 首先检查 Inbox (使用 read_inbox)，如果有新消息，根据需要更新任务白板 (使用 manage_tasks)。
+3. 如果有 'in_progress' 的任务，请执行它（使用相关工具）。
+4. 如果没有任务，或者任务都已完成，请根据 Persona 自主创建新任务 (manage_tasks action='add')。
+5. 任务完成后，务必将状态更新为 'completed'。
+6. **请使用中文进行思考和回复**。
 </instructions>
-
-<tools>
-可用工具: {tool_names}
-</tools>
-
-<output_format>
-{{
-  "thought": "清晰的步骤推理。为什么执行此操作？它与目标有何关联？(请使用中文)",
-  "decision": "execute_tool" | "wait",
-  "action": {{
-      "tool": "tool_name",
-      "args": {{ ... }}
-  }}
-}}
-</output_format>
 """
-        try:
-             # Invoke LLM
-            response = llm.invoke([
-                SystemMessage(content=system_prompt),
-                HumanMessage(content=f"Proceed with Step {current_step + 1}.")
-            ])
-            
-            content = response.content
-            
-            # JSON Parsing
-            decision_data = None
-            if isinstance(content, str):
-                clean_content = content.strip()
-                if "```json" in clean_content:
-                    clean_content = clean_content.split("```json")[1].split("```")[0].strip()
-                elif "```" in clean_content:
-                    clean_content = clean_content.split("```")[1].split("```")[0].strip()
-                
-                try:
-                    decision_data = json.loads(clean_content)
-                except json.JSONDecodeError:
-                    match = re.search(r'\{.*\}', clean_content, re.DOTALL)
-                    if match:
-                        decision_data = json.loads(match.group(0))
-                    else:
-                        raise ValueError("No JSON found in response")
-            
-            # Logging & Execution
-            thought = decision_data.get('thought')
-            decision = decision_data.get('decision')
-            
-            logger.info(f"Step {current_step} Thought: {thought}")
-            chat_logger.log_interaction("Thought", f"[Step {current_step}] {thought}")
-            
-            if decision == 'wait':
-                logger.info("Decision: Wait/Done")
-                chat_logger.log_interaction("Decision", "Wait/Done")
-                break
-                
-            if decision == 'execute_tool':
-                action = decision_data.get("action")
-                tool_name = action.get("tool")
-                tool_args = action.get("args", {})
-                
-                logger.info(f"Decision: Execute Tool '{tool_name}'")
-                chat_logger.log_interaction("Decision", f"Execute {tool_name}", metadata=str(tool_args))
-                
-                selected_tool = next((t for t in tools if t.name == tool_name), None)
-                if selected_tool:
-                    try:
-                        result = selected_tool.invoke(tool_args)
-                        result_str = str(result)
-                        
-                        logger.info(f"Tool Result: {result_str[:100]}...")
-                        chat_logger.log_interaction("Tool", result_str[:1000] + "..." if len(result_str) > 1000 else result_str, metadata=tool_name)
-                        
-                        # Add to Cycle History
-                        cycle_history += f"\nStep {current_step}:\nAction: {tool_name}\nResult: {result_str[:500]}...\n"
-                        
-                        # Auto-Memory Update
-                        try:
-                            memory_entry = f"Step {current_step} Action: {tool_name} | Result: {result_str[:200]}..."
-                            state_manager.update({"short_term_memory": [memory_entry]})
-                        except Exception as e:
-                            logger.error(f"Failed to auto-update memory: {e}")
-                            
-                        current_step += 1
-                        final_result = result
-                        
-                    except Exception as tool_err:
-                        error_msg = f"Tool execution failed: {tool_err}"
-                        logger.error(error_msg)
-                        cycle_history += f"\nStep {current_step}:\nAction: {tool_name}\nResult: {error_msg}\n"
-                        current_step += 1
-                else:
-                    msg = f"Tool {tool_name} not found."
-                    logger.warning(msg)
-                    cycle_history += f"\nStep {current_step}:\nAction: {tool_name}\nResult: {msg}\n"
-                    current_step += 1
-                    
-        except Exception as e:
-            logger.error(f"Planner Step {current_step} failed: {e}")
-            cycle_history += f"\nStep {current_step} Error: {e}\n"
-            current_step += 1
+    
+    # 3. Invoke LLM
+    # We construct a new message history: System + (Previous Messages)
+    # Note: In a real persistent agent, we might want to manage history length.
+    # Here we treat 'state["messages"]' as the conversation history for *this cycle* or short-term.
+    
+    messages = [SystemMessage(content=system_prompt)] + state["messages"]
+    
+    response = llm.invoke(messages)
+    
+    logger.info(f"LLM Response Content: {response.content}")
+    if response.tool_calls:
+        logger.info(f"LLM Tool Calls: {json.dumps(response.tool_calls, default=str, ensure_ascii=False)}")
+        
+    return {"messages": [response]}
 
-    return {"status": "success", "steps_executed": current_step, "final_result": final_result}
+# --- 4. Graph Construction ---
+
+def create_agent_graph():
+    tools = get_all_tools() + [manage_tasks, read_inbox, summarize_memory]
+    tool_node = ToolNode(tools)
+    
+    workflow = StateGraph(AgentState)
+    
+    workflow.add_node("planner", reason_node)
+    workflow.add_node("tools", tool_node)
+    
+    workflow.set_entry_point("planner")
+    
+    def should_continue(state: AgentState):
+        messages = state["messages"]
+        last_message = messages[-1]
+        if isinstance(last_message, AIMessage) and last_message.tool_calls:
+            logger.info(f"Graph Decision: Continue to Tools -> {[tc['name'] for tc in last_message.tool_calls]}")
+            return "tools"
+        logger.info("Graph Decision: End Cycle")
+        return END
+    
+    workflow.add_conditional_edges("planner", should_continue)
+    workflow.add_edge("tools", "planner")
+    
+    return workflow.compile()
+
+# Global Agent Instance
+agent = create_agent_graph()
+
+def run_agent_cycle(source: str = "loop"):
+    """
+    Entry point for the Main Loop.
+    Executes one turn of the agent.
+    """
+    logger.info(f"Starting agent cycle from source: {source}")
+    
+    # In a stateless loop, we might start with empty messages, 
+    # or pass in a specific "Trigger" message.
+    
+    trigger_msg = f"System Wakeup. Source: {source}"
+    chat_logger.log_interaction("System", f"Cycle Started. Source: {source}")
+    
+    inputs = {"messages": [HumanMessage(content=trigger_msg)]}
+    
+    try:
+        # Run the graph
+        # We use a limited recursion depth to prevent infinite loops in one cycle
+        recursion_limit = 100
+        config = {"recursion_limit": recursion_limit}
+        logger.info(f"Cycle Configuration: recursion_limit={recursion_limit}")
+        
+        for output in agent.stream(inputs, config=config):
+            for key, value in output.items():
+                logger.info(f"Node '{key}' finished.")
+                
+                if key == "planner":
+                    # Value is {"messages": [AIMessage(...)]}
+                    for msg in value.get("messages", []):
+                        if isinstance(msg, AIMessage):
+                            # Log Content (Thought)
+                            if msg.content:
+                                chat_logger.log_interaction("Thought", msg.content)
+                            
+                            # Log Tool Calls (Decision)
+                            if msg.tool_calls:
+                                for tc in msg.tool_calls:
+                                    chat_logger.log_interaction("Decision", f"Call Tool: `{tc['name']}`\nArgs: `{json.dumps(tc['args'], ensure_ascii=False)}`")
+
+                if key == "tools":
+                     # value['messages'] would be a list of ToolMessage
+                     for msg in value.get("messages", []):
+                         if isinstance(msg, ToolMessage):
+                             # Truncate long output for readability in logs
+                             content_preview = msg.content[:500] + "..." if len(msg.content) > 500 else msg.content
+                             logger.info(f"Tool Execution Result [{msg.name}]: {content_preview}")
+                             
+                             # Full log to chat history
+                             chat_logger.log_interaction("Tool", f"Result ({msg.name}):\n```\n{msg.content}\n```")
+                
+    except Exception as e:
+        logger.error(f"Agent cycle failed: {e}")
+
+if __name__ == "__main__":
+    # Test run
+    run_agent_cycle("test")

@@ -1,61 +1,63 @@
 import time
-import redis
-from src.core.config import REDIS_URL
-from src.core.celery_app import app
+import threading
+from src.core.config import WORKSPACE_DIR
 from src.utils.logger import setup_logger
-from src.io_bus.adapters.file_watcher import start_file_watcher
+from src.core.planner import run_agent_cycle
 
 logger = setup_logger("core.loop")
 
 class MainLoop:
-    def __init__(self, heartbeat_interval: int = 300):
+    def __init__(self, heartbeat_interval: int = 60):
         self.heartbeat_interval = heartbeat_interval
         self.last_heartbeat = 0.0
-        self.redis_client = redis.from_url(REDIS_URL)
         self.running = True
-        self.observer = None
+        self.inbox_file = WORKSPACE_DIR / "inbox.txt"
 
-    def _is_queue_empty(self) -> bool:
-        # Check celery default queue length
-        try:
-            length = self.redis_client.llen('celery')
-            return length == 0
-        except Exception as e:
-            logger.error(f"Redis error: {e}")
-            return False
+    def _check_inbox(self) -> bool:
+        """Check if inbox has content."""
+        if self.inbox_file.exists():
+            try:
+                # Read first few bytes to check if empty
+                if self.inbox_file.stat().st_size > 0:
+                    content = self.inbox_file.read_text(encoding='utf-8').strip()
+                    return len(content) > 0
+            except Exception:
+                pass
+        return False
 
     def run(self) -> None:
-        logger.info("AI Humanity Main Loop Started")
-        
-        # Start IO Watchers
-        self.observer = start_file_watcher()
+        logger.info("AI Humanity Main Loop Started (Single Process)")
+        logger.info(f"Monitoring {self.inbox_file}")
         
         while self.running:
             try:
                 current_time = time.time()
+                triggered = False
+                source = "unknown"
                 
-                # 1. Check if we need to emit a heartbeat
-                if self._is_queue_empty():
-                    time_since_last = current_time - self.last_heartbeat
-                    if time_since_last >= self.heartbeat_interval:
-                        logger.info("System idle, triggering heartbeat...")
-                        # Import here to avoid circular imports if any
-                        from src.core.planner import execute_cycle
-                        
-                        # Send heartbeat task
-                        logger.info("Sending heartbeat task to Celery...")
-                        execute_cycle.delay(source="system.heartbeat")
-                        self.last_heartbeat = current_time
+                # 1. Check Inbox
+                if self._check_inbox():
+                    logger.info("Inbox has content. Waking up Agent.")
+                    source = "inbox"
+                    triggered = True
                 
-                # 2. Sleep to prevent busy loop
-                time.sleep(1.0)
+                # 2. Check Heartbeat
+                elif (current_time - self.last_heartbeat) >= self.heartbeat_interval:
+                    logger.info("Heartbeat interval reached. Waking up Agent.")
+                    source = "heartbeat"
+                    triggered = True
+                    self.last_heartbeat = current_time
+                
+                # 3. Execute Agent if triggered
+                if triggered:
+                    run_agent_cycle(source=source)
+                
+                # 4. Sleep
+                time.sleep(2.0)
                 
             except KeyboardInterrupt:
                 logger.info("Stopping main loop...")
                 self.running = False
-                if self.observer:
-                    self.observer.stop()
-                    self.observer.join()
             except Exception as e:
                 logger.error(f"Error in main loop: {e}")
                 time.sleep(5.0)
