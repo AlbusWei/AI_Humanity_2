@@ -43,6 +43,7 @@ class MainLoop:
                         from src.core.planner import execute_cycle
                         
                         # Send heartbeat task
+                        logger.info("Sending heartbeat task to Celery...")
                         execute_cycle.delay(source="system.heartbeat")
                         self.last_heartbeat = current_time
                 

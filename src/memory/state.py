@@ -2,6 +2,8 @@ import json
 import threading
 import uuid
 import datetime
+import msvcrt
+import os
 from typing import Dict, Any, List, Optional
 from pathlib import Path
 from pydantic import BaseModel, Field
@@ -40,6 +42,24 @@ class StateManager:
         self._lock = threading.Lock()
         self._ensure_state_file()
 
+    def _lock_file(self, f):
+        """Acquire an exclusive lock on the file (Windows msvcrt)."""
+        try:
+            # Lock the first 100MB region to be safe
+            msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 100 * 1024 * 1024)
+        except Exception as e:
+            # If locking fails (e.g. not a file, or permission), just log
+            # In a real scenario we might want to retry or crash.
+            logger.warning(f"Failed to acquire file lock: {e}")
+
+    def _unlock_file(self, f):
+        """Release the lock."""
+        try:
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 100 * 1024 * 1024)
+        except Exception:
+            pass
+
     def _ensure_state_file(self) -> None:
         if not self.state_file.exists():
             initial_state = SystemState()
@@ -51,9 +71,17 @@ class StateManager:
                 if not self.state_file.exists():
                     return SystemState()
                 
+                # Use 'r' mode.
                 with open(self.state_file, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-                    return SystemState(**data)
+                    self._lock_file(f)
+                    try:
+                        # Check if file is empty
+                        if os.path.getsize(self.state_file) == 0:
+                            return SystemState()
+                        data = json.load(f)
+                        return SystemState(**data)
+                    finally:
+                        self._unlock_file(f)
             except Exception as e:
                 logger.error(f"Failed to load state: {e}")
                 return SystemState()
@@ -61,22 +89,33 @@ class StateManager:
     def save_state(self, state: SystemState) -> None:
         with self._lock:
             try:
-                import datetime
                 state.last_updated = datetime.datetime.now().isoformat()
                 
                 # Ensure directory exists
                 self.state_file.parent.mkdir(parents=True, exist_ok=True)
                 
-                with open(self.state_file, 'w', encoding='utf-8') as f:
-                    # Pydantic V2 compatibility
-                    if hasattr(state, "model_dump_json"):
-                        f.write(state.model_dump_json(indent=2))
-                    else:
-                        f.write(state.json(indent=2))
+                # Use 'r+' if exists to update, else 'w' to create
+                # 'w' truncates immediately, which is risky before locking.
+                mode = 'r+' if self.state_file.exists() else 'w'
+                
+                with open(self.state_file, mode, encoding='utf-8') as f:
+                    self._lock_file(f)
+                    try:
+                        if hasattr(state, "model_dump_json"):
+                            content = state.model_dump_json(indent=2)
+                        else:
+                            content = state.json(indent=2)
+                        
+                        f.seek(0)
+                        f.write(content)
+                        f.truncate()
+                    finally:
+                        self._unlock_file(f)
             except Exception as e:
                 logger.error(f"Failed to save state: {e}")
 
     def update(self, updates: Dict[str, Any]) -> SystemState:
+        # Load state inside its own lock
         current = self.load_state()
         current_dict = current.dict()
         
@@ -84,12 +123,12 @@ class StateManager:
         if 'short_term_memory' in updates:
             new_mem = updates.pop('short_term_memory')
             if isinstance(new_mem, list):
-                # Append new items, keep max 20
+                # Append new items, keep max 50
                 current.short_term_memory.extend(new_mem)
-                current.short_term_memory = current.short_term_memory[-20:]
+                current.short_term_memory = current.short_term_memory[-50:]
             elif isinstance(new_mem, str):
                 current.short_term_memory.append(new_mem)
-                current.short_term_memory = current.short_term_memory[-20:]
+                current.short_term_memory = current.short_term_memory[-50:]
             
             # Update dict with modified list
             current_dict['short_term_memory'] = current.short_term_memory
@@ -98,6 +137,24 @@ class StateManager:
         new_state = SystemState(**current_dict)
         self.save_state(new_state)
         return new_state
+
+    def update_task_status(self, task_id: str, status: str) -> bool:
+        """
+        Helper to update a specific task's status directly.
+        """
+        with self._lock:
+            state = self.load_state()
+            found = False
+            for task in state.tasks:
+                if task.id == task_id:
+                    task.status = status
+                    found = True
+                    break
+            
+            if found:
+                self.save_state(state)
+                return True
+            return False
 
 # Global instance
 state_manager = StateManager()

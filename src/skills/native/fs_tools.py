@@ -22,13 +22,45 @@ def _resolve_workspace_path(path: str) -> Path:
     return WORKSPACE_DIR / p
 
 @tool
-def read_file(path: str) -> str:
-    """Reads the content of a file within the workspace."""
+def read_file(path: str, start_line: int = 1, limit: int = 1000) -> str:
+    """
+    Reads the content of a file within the workspace with metadata.
+    Args:
+        path: Relative or absolute path to the file.
+        start_line: Line number to start reading from (1-based).
+        limit: Maximum number of lines to read.
+    """
     try:
         safe_path = PathGuard.check_read(_resolve_workspace_path(path))
         if not safe_path.exists():
             return f"Error: File {path} does not exist."
-        return safe_path.read_text(encoding='utf-8')
+            
+        content = safe_path.read_text(encoding='utf-8')
+        lines = content.splitlines()
+        total_lines = len(lines)
+        file_size = len(content)
+        
+        # Calculate range
+        start_idx = max(0, start_line - 1)
+        end_idx = min(total_lines, start_idx + limit)
+        
+        selected_lines = lines[start_idx:end_idx]
+        output_content = "\n".join(selected_lines)
+        
+        is_eof = end_idx >= total_lines
+        eof_marker = "(End of File)" if is_eof else f"(More content available: {total_lines - end_idx} lines remaining)"
+        
+        # Structured Output
+        result = f"""File: {safe_path.name}
+Path: {safe_path}
+Size: {file_size} bytes
+Lines: {total_lines} (Showing {start_line} to {end_idx})
+---
+{output_content}
+---
+{eof_marker}"""
+        return result
+        
     except Exception as e:
         return f"Error reading file: {e}"
 

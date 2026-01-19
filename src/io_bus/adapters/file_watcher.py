@@ -15,7 +15,10 @@ class InboxHandler(FileSystemEventHandler):
             try:
                 execute_cycle.delay(source="file_watcher", payload={"event": "inbox_modified"})
             except Exception as e:
-                logger.error(f"Failed to enqueue task: {e}")
+                if "10061" in str(e):
+                    logger.error(f"Failed to enqueue task: Redis connection refused. Please ensure Redis is running. Error: {e}")
+                else:
+                    logger.error(f"Failed to enqueue task: {e}")
 
 def start_file_watcher():
     path = str(INBOX_FILE.parent)
